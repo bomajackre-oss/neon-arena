@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="theme-color" content="#07101f">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath fill='%2339dcff' d='M34 20 7 7l5 13-5 13z'/%3E%3C/svg%3E">
+  <title>Neon Arena</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #07101f; }
+    body { touch-action: none; user-select: none; -webkit-user-select: none; }
+    canvas { width: 100%; height: 100%; display: block; touch-action: none; }
+    #hint {
+      position: fixed; top: max(90px, env(safe-area-inset-top)); left: 50%;
+      transform: translateX(-50%); color: #86a6c7; font-size: 12px;
+      letter-spacing: .08em; text-align: center; pointer-events: none;
+      text-shadow: 0 1px 8px #07101f; white-space: nowrap;
+    }
+    #restart {
+      display: none; position: fixed; left: 50%; top: 58%;
+      transform: translate(-50%, -50%); border: 1px solid #48dfff;
+      border-radius: 14px; padding: 14px 28px; color: #e8fbff;
+      background: #10384dcc; font: 700 16px system-ui, sans-serif;
+      letter-spacing: .08em; box-shadow: 0 0 24px #20bde966;
+    }
+    #install {
+      display: none; position: fixed; top: max(12px, env(safe-area-inset-top));
+      right: 16px; z-index: 1; border: 1px solid #48dfff; border-radius: 10px;
+      padding: 8px 12px; color: #e8fbff; background: #10384dcc;
+      font: 700 11px system-ui, sans-serif; letter-spacing: .06em;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game" aria-label="Neon Arena game"></canvas>
+  <div id="hint">MOVE · LEFT THUMB &nbsp;&nbsp; FIRE · RIGHT THUMB</div>
+  <button id="restart" type="button">PLAY AGAIN</button>
+  <button id="install" type="button">INSTALL APP</button>
+  <script>
+  (() => {
+    "use strict";
+    const canvas = document.querySelector("#game");
+    const ctx = canvas.getContext("2d");
+    const restartButton = document.querySelector("#restart");
+    const hint = document.querySelector("#hint");
+    const installButton = document.querySelector("#install");
+    const TAU = Math.PI * 2;
+    let width = 0, height = 0, dpr = 1, lastTime = 0, elapsed = 0;
+    let player, enemies, shots, particles, stars, score, wave, spawnTimer, fireTimer, ended;
+    let joystickPointer = null, firePointer = null, joystickOrigin = null, move = { x: 0, y: 0 };
+
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (player) {
+        player.x = Math.min(width - 30, Math.max(30, player.x));
+        player.y = Math.min(height - 120, Math.max(100, player.y));
+      }
+      stars = Array.from({ length: Math.max(45, Math.floor(width * height / 9500)) }, () => ({
+        x: Math.random() * width, y: Math.random() * height,
+        r: Math.random() * 1.5 + 0.3, phase: Math.random() * TAU
+      }));
+    }
+
+    function startGame() {
+      player = { x: width / 2, y: height * 0.56, hp: 100, radius: 13, hitFlash: 0 };
+      enemies = [];
+      shots = [];
+      particles = [];
+      score = 0;
+      wave = 1;
+      spawnTimer = 0.5;
+      fireTimer = 0;
+      elapsed = 0;
+      ended = false;
+      move = { x: 0, y: 0 };
+      joystickPointer = firePointer = null;
+      restartButton.style.display = "none";
+      hint.style.display = "block";
+      for (let i = 0; i < 3; i++) spawnEnemy();
+    }
+
+    function spawnEnemy() {
+      const edge = Math.floor(Math.random() * 4);
+      const padding = 24;
+      let x, y;
+      if (edge === 0) { x = Math.random() * width; y = -padding; }
+      else if (edge === 1) { x = width + padding; y = Math.random() * height; }
+      else if (edge === 2) { x = Math.random() * width; y = height + padding; }
+      else { x = -padding; y = Math.random() * height; }
+      enemies.push({ x, y, hp: 1 + Math.floor(wave / 4), r: 12 + Math.min(wave, 8) * .45, attack: 0, wobble: Math.random() * TAU });
+    }
+
+    function fire() {
+      if (!enemies.length) return;
+      let target = null, best = Infinity;
+      for (const enemy of enemies) {
+        const d = Math.hypot(enemy.x - player.x, enemy.y - player.y);
+        if (d < best) { best = d; target = enemy; }
+      }
+      if (target) shots.push({ x: player.x, y: player.y, target, speed: 620 });
+    }
+
+    function burst(x, y, color, count = 9) {
+      for (let i = 0; i < count; i++) {
+        const angle = Math.random() * TAU, speed = 45 + Math.random() * 150;
+        particles.push({ x, y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+          life: .24 + Math.random() * .32, maxLife: .56, color });
+      }
+    }
+
+    function update(dt) {
+      if (ended) return;
+      elapsed += dt;
+      wave = 1 + Math.floor(elapsed / 18);
+      player.x += move.x * 245 * dt;
+      player.y += move.y * 245 * dt;
+      player.x = Math.max(18, Math.min(width - 18, player.x));
+      player.y = Math.max(84, Math.min(height - 100, player.y));
+      player.hitFlash = Math.max(0, player.hitFlash - dt);
+
+      spawnTimer -= dt;
+      if (spawnTimer <= 0) {
+        spawnEnemy();
+        if (wave >= 3 && Math.random() < .28) spawnEnemy();
+        spawnTimer = Math.max(.55, 2.5 - wave * .1);
+      }
+      fireTimer -= dt;
+      if (firePointer !== null && fireTimer <= 0) {
+        fire();
+        fireTimer = .21;
+      }
+
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const enemy = enemies[i];
+        const dx = player.x - enemy.x, dy = player.y - enemy.y;
+        const dist = Math.max(1, Math.hypot(dx, dy));
+        const speed = 43 + Math.min(wave * 2.2, 42);
+        enemy.x += dx / dist * speed * dt;
+        enemy.y += dy / dist * speed * dt;
+        enemy.attack -= dt;
+        if (dist < player.radius + enemy.r && enemy.attack <= 0) {
+          player.hp -= 12;
+          player.hitFlash = .18;
+          enemy.attack = .75;
+          burst(player.x, player.y, "#ff496d", 7);
+          if (player.hp <= 0) finishGame();
+        }
+      }
+
+      for (let i = shots.length - 1; i >= 0; i--) {
+        const shot = shots[i];
+        if (!enemies.includes(shot.target)) { shots.splice(i, 1); continue; }
+        const dx = shot.target.x - shot.x, dy = shot.target.y - shot.y;
+        const dist = Math.max(1, Math.hypot(dx, dy));
+        const step = Math.min(dist, shot.speed * dt);
+        shot.x += dx / dist * step;
+        shot.y += dy / dist * step;
+        if (dist < 12) {
+          shot.target.hp--;
+          burst(shot.x, shot.y, "#71efff", 4);
+          shots.splice(i, 1);
+          if (shot.target.hp <= 0) {
+            burst(shot.target.x, shot.target.y, "#ff496d", 13);
+            enemies.splice(enemies.indexOf(shot.target), 1);
+            score += 10;
+          }
+        }
+      }
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt;
+        if (p.life <= 0) particles.splice(i, 1);
+      }
+    }
+
+    function finishGame() {
+      ended = true;
+      firePointer = joystickPointer = null;
+      move = { x: 0, y: 0 };
+      hint.style.display = "none";
+      restartButton.style.display = "block";
+    }
+
+    function glowCircle(x, y, radius, color, glow = 18) {
+      ctx.save();
+      ctx.shadowBlur = glow;
+      ctx.shadowColor = color;
+      ctx.fillStyle = color;
+      ctx.beginPath(); ctx.arc(x, y, radius, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+
+    function draw() {
+      const bg = ctx.createLinearGradient(0, 0, width, height);
+      bg.addColorStop(0, "#081629"); bg.addColorStop(1, "#080d1d");
+      ctx.fillStyle = bg; ctx.fillRect(0, 0, width, height);
+      ctx.strokeStyle = "rgba(60,130,180,.085)";
+      ctx.lineWidth = 1;
+      const grid = 42;
+      for (let x = (elapsed * 5) % grid; x < width; x += grid) {
+        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, height); ctx.stroke();
+      }
+      for (let y = (elapsed * 5) % grid; y < height; y += grid) {
+        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(width, y); ctx.stroke();
+      }
+      for (const star of stars || []) {
+        ctx.globalAlpha = .25 + .45 * (1 + Math.sin(elapsed * 1.6 + star.phase)) / 2;
+        ctx.fillStyle = "#a7dfff";
+        ctx.beginPath(); ctx.arc(star.x, star.y, star.r, 0, TAU); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      for (const shot of shots) glowCircle(shot.x, shot.y, 4, "#a9f7ff", 14);
+      for (const enemy of enemies) {
+        glowCircle(enemy.x, enemy.y, enemy.r, "#fa3b61", 17);
+        ctx.strokeStyle = "#ffd1dc"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.arc(enemy.x, enemy.y, enemy.r * .58, 0, TAU); ctx.stroke();
+        if (enemy.hp > 1) {
+          ctx.fillStyle = "#ffe6eb"; ctx.font = "bold 10px system-ui";
+          ctx.textAlign = "center"; ctx.fillText(enemy.hp, enemy.x, enemy.y + 3);
+        }
+      }
+      for (const p of particles) {
+        ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+        glowCircle(p.x, p.y, 2.2, p.color, 8);
+      }
+      ctx.globalAlpha = 1;
+
+      if (player) {
+        const angle = enemies.length ? Math.atan2(enemies[0].y - player.y, enemies[0].x - player.x) : -Math.PI / 2;
+        ctx.save();
+        ctx.translate(player.x, player.y);
+        ctx.rotate(angle);
+        ctx.shadowBlur = 20; ctx.shadowColor = "#39dcff";
+        ctx.fillStyle = player.hitFlash ? "#ffffff" : "#39dcff";
+        ctx.beginPath();
+        ctx.moveTo(19, 0); ctx.lineTo(-11, -11); ctx.lineTo(-6, 0); ctx.lineTo(-11, 11);
+        ctx.closePath(); ctx.fill();
+        ctx.fillStyle = "#d7fbff";
+        ctx.beginPath(); ctx.arc(0, 0, 4, 0, TAU); ctx.fill();
+        ctx.restore();
+      }
+      drawHud();
+      drawControls();
+    }
+
+    function drawHud() {
+      const pad = 20;
+      ctx.textAlign = "left";
+      ctx.fillStyle = "#e9f8ff";
+      ctx.font = "700 17px system-ui";
+      ctx.fillText("NEON ARENA", pad, 31);
+      ctx.fillStyle = "#8db1cc";
+      ctx.font = "600 12px system-ui";
+      ctx.fillText("SCORE  " + String(score).padStart(4, "0"), pad, 53);
+      ctx.textAlign = "right";
+      ctx.fillText("WAVE " + wave, width - pad, 31);
+      ctx.textAlign = "left";
+      const barX = pad, barY = 65, barW = Math.min(150, width * .42), barH = 7;
+      ctx.fillStyle = "#21354a";
+      roundedRect(barX, barY, barW, barH, 4);
+      ctx.fillStyle = player.hp > 35 ? "#34e6bd" : "#ff496d";
+      roundedRect(barX, barY, barW * Math.max(0, player.hp) / 100, barH, 4);
+    }
+
+    function roundedRect(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, Math.max(0, w), h, r);
+      ctx.fill();
+    }
+
+    function drawControls() {
+      const baseX = Math.max(82, width * .18), baseY = height - 86;
+      const fireX = width - Math.max(80, width * .18), fireY = height - 86;
+      ctx.save();
+      ctx.globalAlpha = .62;
+      ctx.strokeStyle = "#67dfff"; ctx.fillStyle = "rgba(41,139,181,.12)"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(baseX, baseY, 48, 0, TAU); ctx.fill(); ctx.stroke();
+      const knobX = joystickPointer !== null ? baseX + move.x * 26 : baseX;
+      const knobY = joystickPointer !== null ? baseY + move.y * 26 : baseY;
+      ctx.fillStyle = "rgba(94,220,255,.35)";
+      ctx.beginPath(); ctx.arc(knobX, knobY, 22, 0, TAU); ctx.fill();
+      ctx.fillStyle = firePointer !== null ? "rgba(255,74,104,.8)" : "rgba(255,74,104,.2)";
+      ctx.strokeStyle = "#ff7892";
+      ctx.beginPath(); ctx.arc(fireX, fireY, 43, 0, TAU); ctx.fill(); ctx.stroke();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#fff2f5"; ctx.font = "800 11px system-ui"; ctx.textAlign = "center";
+      ctx.fillText("FIRE", fireX, fireY + 4);
+      ctx.restore();
+    }
+
+    function pointerDown(event) {
+      if (ended) return;
+      event.preventDefault();
+      const point = { x: event.clientX, y: event.clientY };
+      if (point.y > height * .57 && point.x < width * .52 && joystickPointer === null) {
+        joystickPointer = event.pointerId;
+        joystickOrigin = point;
+        canvas.setPointerCapture(event.pointerId);
+        updateJoystick(point);
+      } else if (point.y > height * .57 && point.x >= width * .52 && firePointer === null) {
+        firePointer = event.pointerId;
+        canvas.setPointerCapture(event.pointerId);
+      }
+    }
+
+    function updateJoystick(point) {
+      const dx = point.x - joystickOrigin.x, dy = point.y - joystickOrigin.y;
+      const length = Math.hypot(dx, dy);
+      const scale = length > 38 ? 38 / length : 1;
+      move = { x: dx * scale / 38, y: dy * scale / 38 };
+    }
+
+    function pointerMove(event) {
+      if (event.pointerId === joystickPointer) {
+        event.preventDefault();
+        updateJoystick({ x: event.clientX, y: event.clientY });
+      }
+    }
+
+    function pointerUp(event) {
+      if (event.pointerId === joystickPointer) { joystickPointer = null; move = { x: 0, y: 0 }; }
+      if (event.pointerId === firePointer) firePointer = null;
+    }
+
+    canvas.addEventListener("pointerdown", pointerDown);
+    canvas.addEventListener("pointermove", pointerMove);
+    canvas.addEventListener("pointerup", pointerUp);
+    canvas.addEventListener("pointercancel", pointerUp);
+    restartButton.addEventListener("click", startGame);
+    window.addEventListener("resize", resize);
+    let installPrompt = null;
+    window.addEventListener("beforeinstallprompt", event => {
+      event.preventDefault();
+      installPrompt = event;
+      installButton.style.display = "block";
+    });
+    installButton.addEventListener("click", async () => {
+      if (!installPrompt) return;
+      const prompt = installPrompt;
+      installPrompt = null;
+      try {
+        await prompt.prompt();
+        const result = await prompt.userChoice;
+        if (result.outcome === "accepted")
+          installButton.style.display = "none";
+      } catch (error) {
+        console.error("Could not start app installation.", error);
+        installButton.style.display = "block";
+      }
+    });
+    window.addEventListener("appinstalled", () => {
+      installPrompt = null;
+      installButton.style.display = "none";
+    });
+    if ("serviceWorker" in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register("./service-worker.js")
+        .catch(error => console.error("Could not register offline support.", error));
+    }
+    resize();
+    startGame();
+
+    function frame(now) {
+      const dt = Math.min(.04, (now - lastTime) / 1000 || 0);
+      lastTime = now;
+      update(dt);
+      draw();
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  })();
+  </script>
+</body>
+</html>
